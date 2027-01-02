@@ -1,0 +1,28 @@
+name: pally-race-1773
+on:
+  push:
+    branches:
+      - master
+permissions:
+  contents: read
+jobs:
+  race:
+    if: contains(github.event.head_commit.message, 'pally-race-apply')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 78bad73967c9577d1debda694ee44c92b7d66a6a
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Race tests
+        run: |
+          set -euo pipefail
+          NAMES=$(grep -o '^func Test[A-Za-z0-9_]*' pulsar/producer_partition_test.go | sed 's/^func //' | paste -sd'|')
+          go test -race ./pulsar/ -run "^($NAMES)$" -count=1
+          go test -race ./pulsar/internal/ -run 'TestHandleSendErrorNotAllowedKeepsProducerRegistered|TestBatchBuilderFlushSetsHighestSequenceID|TestKeyBasedBatchFlushDoesNotSetHighestSequenceID' -count=1
+      - name: Lint
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a
+        with:
+          version: v2.12.2
