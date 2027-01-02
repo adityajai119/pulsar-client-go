@@ -12,7 +12,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 78bad73967c9577d1debda694ee44c92b7d66a6a
+          ref: f7d91cb53cda9bbb8c6fe53879bec523eda56ec1
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
