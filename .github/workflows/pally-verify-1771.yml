@@ -1,0 +1,229 @@
+name: pally-verify-1771
+on: workflow_dispatch
+permissions:
+  contents: write
+jobs:
+  verify-and-push:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: patch, verify and push
+        run: |
+          set -euo pipefail
+          git config user.name "Tummala Mohan Aditya"
+          git config user.email "tummalamohanaditya119@gmail.com"
+          git checkout -B fix/seek-after-cumulative-ack origin/fix/seek-after-cumulative-ack
+          test "$(git rev-parse HEAD)" = "cfcf55eb3fd68d87e3408407e6812c76f19b3114"
+          python3 - <<'PY'
+          import pathlib
+
+          p = pathlib.Path("pulsar/ack_grouping_tracker.go")
+          s = p.read_text()
+
+          old = "\tflush()\n\n\tflushAndClean()\n\n\tclose()\n"
+          new = "\tflush()\n\n\tflushAndClean()\n\n\treset()\n\n\tclose()\n"
+          assert s.count(old) == 1, s.count(old)
+          s = s.replace(old, new, 1)
+
+          old = (
+              "func (i *immediateAckGroupingTracker) flushAndClean() {\n"
+              "}\n"
+              "\n"
+              "func (i *immediateAckGroupingTracker) close() {\n"
+              "}\n"
+          )
+          new = (
+              "func (i *immediateAckGroupingTracker) flushAndClean() {\n"
+              "}\n"
+              "\n"
+              "func (i *immediateAckGroupingTracker) reset() {\n"
+              "}\n"
+              "\n"
+              "func (i *immediateAckGroupingTracker) close() {\n"
+              "}\n"
+          )
+          assert s.count(old) == 1, s.count(old)
+          s = s.replace(old, new, 1)
+
+          old = "func (*nonPersistentAckGroupingTracker) flushAndClean()               {}\n"
+          new = old + "func (*nonPersistentAckGroupingTracker) reset()                        {}\n"
+          assert s.count(old) == 1, s.count(old)
+          s = s.replace(old, new, 1)
+
+          old = (
+              "func (t *timedAckGroupingTracker) flushAndClean() {\n"
+              "\tif acks := t.clearPendingAcks(); len(acks) > 0 {\n"
+              "\t\tt.flushIndividual(acks)\n"
+              "\t}\n"
+              "\tif id, ok := t.takeCumulativeAck(true); ok {\n"
+              "\t\tt.ackCumulative(id)\n"
+              "\t}\n"
+              "}\n"
+              "\n"
+          )
+          new = old + (
+              "// reset forgets the cumulative ack position, the pending cumulative ack flag\n"
+              "// and the pending individual acks without sending anything. requestSeek and\n"
+              "// internalSeekByTime call it once the broker has confirmed a seek: an ack made\n"
+              "// while the seek was in flight is accepted against the position flushAndClean\n"
+              "// reset before the request, and sending it after the seek would move the\n"
+              "// cursor past the new position for later consumers.\n"
+              "//\n"
+              "// It must not send anything: flushAndClean sends on the consumer's events\n"
+              "// channel, which only the events loop drains, and the seek success path runs\n"
+              "// on that loop, so calling it there can deadlock.\n"
+              "func (t *timedAckGroupingTracker) reset() {\n"
+              "\tt.Lock()\n"
+              "\tdefer t.Unlock()\n"
+              "\tt.lastCumulativeAck = EarliestMessageID()\n"
+              "\tatomic.StoreInt32(&t.cumulativeAckRequired, 0)\n"
+              "\tt.pendingAcks = make(map[position]*bitset.BitSet)\n"
+              "}\n"
+              "\n"
+          )
+          assert s.count(old) == 1, s.count(old)
+          s = s.replace(old, new, 1)
+          p.write_text(s)
+
+          p = pathlib.Path("pulsar/consumer_partition.go")
+          s = p.read_text()
+
+          old = (
+              "func (pc *partitionConsumer) requestSeek(msgID *messageID) error {\n"
+              "\tif err := pc.requestSeekWithoutClear(msgID); err != nil {\n"
+              "\t\treturn err\n"
+              "\t}\n"
+          )
+          new = old + (
+              "\t// The broker has confirmed the seek. Discard any ack made while it was in\n"
+              "\t// flight, so it cannot be sent after the seek and move the cursor past the\n"
+              "\t// new position for later consumers. The seek flushed the acks pending before\n"
+              "\t// it; this must not send anything, since it runs on the events loop.\n"
+              "\tpc.ackGroupingTracker.reset()\n"
+          )
+          assert s.count(old) == 1, s.count(old)
+          s = s.replace(old, new, 1)
+
+          old = (
+              "\tif err != nil {\n"
+              "\t\tpc.log.WithError(err).Error(\"Failed to reset to message publish time\")\n"
+              "\t\tseek.err = err\n"
+              "\t\treturn\n"
+              "\t}\n"
+          )
+          new = old + (
+              "\t// The broker has confirmed the seek: discard any ack made while it was in\n"
+              "\t// flight, as requestSeek does.\n"
+              "\tpc.ackGroupingTracker.reset()\n"
+          )
+          assert s.count(old) == 1, s.count(old)
+          s = s.replace(old, new, 1)
+          p.write_text(s)
+
+          p = pathlib.Path("pulsar/ack_grouping_tracker_test.go")
+          s = p.read_text()
+
+          anchor = "func TestDuplicateAfterClose(t *testing.T) {\n"
+          new_test = (
+              "// TestResetDiscardsAcksWithoutSending verifies the reset that requestSeek and\n"
+              "// internalSeekByTime call once the broker confirms a seek. Acks made while the\n"
+              "// seek was in flight were accepted against the position flushAndClean reset\n"
+              "// before the request, so reset must drop them without sending anything; sent\n"
+              "// after the seek, an ack for a message the broker redelivers moves the cursor\n"
+              "// forward again for later consumers.\n"
+              "func TestResetDiscardsAcksWithoutSending(t *testing.T) {\n"
+              "\tvar acker mockAcker\n"
+              "\ttracker := newAckGroupingTracker(&AckGroupingOptions{MaxSize: 1000, MaxTime: 0}, nil,\n"
+              "\t\tfunc(id MessageID) { acker.ackCumulative(id) }, func(ids []*pb.MessageIdData) { acker.ack(ids) })\n"
+              "\n"
+              "\tsent := &messageID{ledgerID: 1, entryID: 10}\n"
+              "\ttracker.addCumulative(sent)\n"
+              "\ttracker.flushAndClean()\n"
+              "\tassert.Equal(t, int64(1), acker.getCumulativeLedgerID())\n"
+              "\n"
+              "\t// The position was reset before the seek, so an ack made while the seek is\n"
+              "\t// in flight is accepted, both cumulative and individual.\n"
+              "\tlate := &messageID{ledgerID: 1, entryID: 4}\n"
+              "\ttracker.addCumulative(late)\n"
+              "\ttracker.add(&messageID{ledgerID: 1, entryID: 6})\n"
+              "\n"
+              "\t// The broker confirms the seek.\n"
+              "\ttracker.reset()\n"
+              "\n"
+              "\t// Nothing the late ack queued may be sent.\n"
+              "\ttracker.flush()\n"
+              "\tassert.Equal(t, int64(1), acker.getCumulativeLedgerID())\n"
+              "\tassert.Equal(t, 0, len(acker.getLedgerIDs()))\n"
+              "\n"
+              "\t// The messages redelivered from the new position are not duplicates.\n"
+              "\tassert.False(t, tracker.isDuplicate(sent))\n"
+              "\tassert.False(t, tracker.isDuplicate(late))\n"
+              "\tassert.False(t, tracker.isDuplicate(&messageID{ledgerID: 1, entryID: 6}))\n"
+              "\n"
+              "\t// An ack queued before another reset is discarded as well, and acks made\n"
+              "\t// after the reset still work.\n"
+              "\ttracker.addCumulative(&messageID{ledgerID: 2, entryID: 1})\n"
+              "\ttracker.reset()\n"
+              "\ttracker.flush()\n"
+              "\tassert.Equal(t, int64(1), acker.getCumulativeLedgerID())\n"
+              "\ttracker.addCumulative(&messageID{ledgerID: 2, entryID: 1})\n"
+              "\ttracker.flush()\n"
+              "\tassert.Equal(t, int64(2), acker.getCumulativeLedgerID())\n"
+              "\tassert.True(t, tracker.isDuplicate(&messageID{ledgerID: 2, entryID: 1}))\n"
+              "}\n"
+              "\n"
+          )
+          assert s.count(anchor) == 1, s.count(anchor)
+          s = s.replace(anchor, new_test + anchor, 1)
+          p.write_text(s)
+          print("patched")
+          PY
+          gofmt -w pulsar/ack_grouping_tracker.go pulsar/ack_grouping_tracker_test.go pulsar/consumer_partition.go
+          test -z "$(gofmt -l pulsar/ack_grouping_tracker.go pulsar/ack_grouping_tracker_test.go pulsar/consumer_partition.go)"
+          go vet ./pulsar/
+          git worktree add /tmp/base cfcf55eb3fd68d87e3408407e6812c76f19b3114
+          cp pulsar/ack_grouping_tracker_test.go /tmp/base/pulsar/ack_grouping_tracker_test.go
+          if (cd /tmp/base && go test ./pulsar/ -run TestResetDiscardsAcksWithoutSending -count=1 > /tmp/before.log 2>&1); then
+            echo "expected the new test to fail on base"
+            cat /tmp/before.log
+            exit 1
+          fi
+          echo "=== new test on base (expected failure) ==="
+          cat /tmp/before.log
+          git worktree remove --force /tmp/base
+          go test ./pulsar/ -run 'TestNoCacheTracker|TestCachedTracker|TestTimedTracker.*|TestFlushAndCleanResetsSentCumulativeAck|TestResetDiscardsAcksWithoutSending|TestDuplicateAfterClose|TestCloseFlush.*|TestConcurrentCloseDoesNotPanic|TestTrackerPendingAcks|TestIsNonPersistentTopic|TestNonPersistentAckGroupingTrackerIsNoOp' -count=1 -v | tee /tmp/pally-1771-test.log
+          grep -q -- "--- PASS: TestResetDiscardsAcksWithoutSending" /tmp/pally-1771-test.log
+          grep -q -- "--- PASS: TestFlushAndCleanResetsSentCumulativeAck" /tmp/pally-1771-test.log
+          git add pulsar/ack_grouping_tracker.go pulsar/ack_grouping_tracker_test.go pulsar/consumer_partition.go
+          git diff --cached --stat
+          git commit -s -q -F - <<'MSG'
+          fix(consumer): discard acks made during a seek once the broker confirms it
+
+          Seek and SeekByTime reset the cumulative ack position in flushAndClean
+          before sending the request, so an AckCumulative made while the seek is
+          in flight is accepted and sent after the broker has moved the cursor.
+          An id equal to or older than the one already sent then moves the cursor
+          forward again for later consumers.
+
+          Add ackGroupingTracker.reset() to drop the position, the pending flag
+          and the pending individual acks without sending anything, and call it
+          on the success path of requestSeek and internalSeekByTime. It must not
+          send there: flushAndClean sends on eventsCh, which only the events loop
+          drains, and the seek success path runs on that loop.
+
+          Add TestResetDiscardsAcksWithoutSending.
+          MSG
+          git log -1 --format='%H %T'
+          git push origin HEAD:refs/heads/fix/seek-after-cumulative-ack
+          git fetch origin master
+          git checkout -B pally-clean-master origin/master
+          git rm -q .github/workflows/pally-verify-1771.yml
+          git commit -q -m "chore: remove temporary pally-verify-1771 workflow"
+          git push origin HEAD:refs/heads/master
